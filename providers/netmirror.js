@@ -1,4 +1,5 @@
 const { getDetails } = require('../utils/tmdb');
+const cheerio = require('cheerio');
 
 const STREAM_CACHE_TTL = 25 * 60 * 1000;
 const PLATFORM_ORDER = ['netflix', 'primevideo', 'hotstar', 'disney'];
@@ -48,7 +49,7 @@ const NEW_TV_DOMAINS = [
 const PLATFORM_MAP = { netflix: { ott: 'nf' }, primevideo: { ott: 'pv' }, hotstar: { ott: 'hs' }, disney: { ott: 'hs' } };
 
 function apiBase() {
-    return (process.env.NETMIRROR_API_BASE || 'https://net27.cc').replace(/\/$/, '');
+    return (process.env.NETMIRROR_API_BASE || 'https://net78.cc').replace(/\/$/, '');
 }
 
 function streamReferer() {
@@ -101,20 +102,44 @@ async function resolveNewTvApi() {
 async function fetchNetflix(tmdbId, type, title, season, episode) {
     try {
         const base = apiBase();
-        const url = type === 'series'
+        let url = type === 'series'
             ? `${base}/api/embed-tmdb/${tmdbId}?type=tv&se=${season}&ep=${episode}`
             : `${base}/api/embed-tmdb/${tmdbId}`;
-        const response = await fetch(url, {
-            headers: {
+        const requestHeaders = {
                 Accept: 'application/json, text/plain, */*',
                 Referer: `${base}/`,
                 'User-Agent': nextUA(),
                 'Accept-Language': nextLang()
-            },
+        };
+        let response = await fetch(url, {
+            headers: requestHeaders,
             signal: AbortSignal.timeout(20000)
         });
-        if (!response.ok) return [];
-        const data = await response.json();
+        if (!response.ok) throw new Error(`Playback API returned HTTP ${response.status}`);
+        let data = await response.json();
+        if (data.needToken) {
+            const watch = new URL(`${base}/watch-tmdb/${tmdbId}`);
+            watch.searchParams.set('type', type === 'series' ? 'tv' : 'movie');
+            if (type === 'series') {
+                watch.searchParams.set('se', season);
+                watch.searchParams.set('ep', episode);
+            }
+            const page = await fetch(watch, { headers: requestHeaders, signal: AbortSignal.timeout(20000) });
+            if (!page.ok) throw new Error(`Watch page returned HTTP ${page.status}`);
+            const $ = cheerio.load(await page.text());
+            const token = $('[data-et]').first().attr('data-et');
+            if (!token) throw new Error('Watch page did not issue a playback token');
+            const playback = new URL(url);
+            playback.searchParams.set('et', token);
+            url = playback.href;
+            response = await fetch(url, {
+                headers: { ...requestHeaders, Referer: watch.href },
+                signal: AbortSignal.timeout(20000)
+            });
+            if (!response.ok) throw new Error(`Token playback API returned HTTP ${response.status}`);
+            data = await response.json();
+            if (data.needToken) throw new Error('Playback token was rejected');
+        }
         if (data.ok !== true) return [];
         const subtitles = (data.captions || []).flatMap((caption, index) => {
             if (!caption.url) return [];
@@ -146,7 +171,7 @@ async function fetchNetflix(tmdbId, type, title, season, episode) {
             ...(subtitles.length ? { subtitles } : {})
         }];
     } catch (error) {
-        console.log(`[NetMirror] Netflix direct failed: ${error.message}`);
+        console.log(`[NetMirror] Netflix direct failed: ${error.message}${error.cause?.code ? ` (${error.cause.code})` : ''}`);
         return [];
     }
 }
@@ -281,13 +306,13 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
 
         const request = (async () => {
             const direct = await fetchNetflix(tmdbId, type, title, season, episode);
-            const fallback = await Promise.all(
+            const fallback = direct.length ? [] : await Promise.all(
                 PLATFORM_ORDER
                     .filter((platform) => platform !== 'netflix' || direct.length === 0)
                     .map((platform) => fetchPlatform(platform, title, type, season, episode))
             );
             const streams = hdOnly([...direct, ...fallback.flat()], true);
-            streamCache.set(key, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL });
+            if (streams.length) streamCache.set(key, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL });
             console.log(`[NetMirror] ${tmdbId} streams ready: ${streams.length}`);
             return streams;
         })().finally(() => inflight.delete(key));
