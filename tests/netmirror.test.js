@@ -87,4 +87,21 @@ test('NetMirror current playback flow', async (t) => {
         assert.ok(result.every(source => source.url.endsWith('.m3u8')));
         assert.ok(discoveryCalls <= 4, 'platforms must share a single discovery batch');
     });
+
+    await t.test('plain Page Not Found from a rotated API retries the verified NewTV host', async () => {
+        const diagnostics = [];
+        global.fetch = async (input, options) => {
+            const url = new URL(input);
+            if (url.pathname === '/checknewtv.php') return Response.json({ token_hash: Buffer.from('https://rotated.example').toString('base64') });
+            if (url.hostname === 'rotated.example') return new Response('Page Not Found', { status: 404 });
+            assert.equal(url.origin, 'https://tv.imgcdn.kim');
+            if (url.pathname.endsWith('search.php')) return Response.json({ searchResult: [{ id: 'id', t: 'Test title' }] });
+            if (url.pathname.endsWith('post.php')) return Response.json({ main_id: 'id', type: 'm' });
+            return Response.json({ video_link: `https://cdn.example/${options.headers.Ott}.m3u8` });
+        };
+        const result = await load()('969681', 'movie', null, null, { hlsOnly: true, diagnostics });
+        assert.ok(result.length);
+        assert.ok(diagnostics.some(item => item.retryHost === 'tv.imgcdn.kim'));
+        assert.ok(diagnostics.every(item => !('token' in item)));
+    });
 });

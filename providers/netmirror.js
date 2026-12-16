@@ -246,23 +246,50 @@ async function getEpisodes(api, showId, postData, config) {
     return result;
 }
 
-async function fetchPlatform(platform, title, type, season, episode) {
+async function fetchPlatform(platform, title, type, season, episode, diagnostics = []) {
+    let stage = 'discovery';
+    let api;
     try {
         const config = PLATFORM_MAP[platform];
-        const api = await resolveNewTvApi();
-        const searchResponse = await fetch(
-            `${api}/newtv/search.php?s=${encodeURIComponent(title)}`,
-            { headers: newTvHeaders(config.ott), signal: AbortSignal.timeout(15000) }
-        );
-        const searchData = await searchResponse.json();
+        api = await resolveNewTvApi();
+        const requestJson = async (path, extra = {}) => {
+            const request = async () => {
+                const response = await fetch(`${api}${path}`, {
+                    headers: newTvHeaders(config.ott, extra), signal: AbortSignal.timeout(15000)
+                });
+                if (!response.ok) {
+                    const error = new Error(`NewTV returned HTTP ${response.status}`);
+                    error.response = { status: response.status };
+                    throw error;
+                }
+                try { return await response.json(); }
+                catch {
+                    const error = new Error(`NewTV returned non-JSON at ${stage}`);
+                    error.code = 'UPSTREAM_NOT_JSON';
+                    error.response = { status: response.status };
+                    throw error;
+                }
+            };
+            try { return await request(); }
+            catch (error) {
+                // This API host is also advertised by the working discovery
+                // service. A rotating host can serve a plain 404 on the server.
+                const knownApi = 'https://tv.imgcdn.kim';
+                if (api === knownApi || process.env.NETMIRROR_NEWTV_API_BASE
+                    || (error.code !== 'UPSTREAM_NOT_JSON' && error.response?.status !== 404)) throw error;
+                diagnostics.push({ platform, stage, retryHost: 'tv.imgcdn.kim' });
+                api = knownApi;
+                return request();
+            }
+        };
+        stage = 'search';
+        const searchData = await requestJson(`/newtv/search.php?s=${encodeURIComponent(title)}`);
+        diagnostics.push({ platform, stage, host: new URL(api).host, matches: (searchData.searchResult || []).length });
         const first = (searchData.searchResult || [])[0];
         if (!first || !first.id) return [];
 
-        const postResponse = await fetch(
-            `${api}/newtv/post.php?id=${encodeURIComponent(first.id)}`,
-            { headers: newTvHeaders(config.ott, { Lastep: '', Usertoken: '' }), signal: AbortSignal.timeout(15000) }
-        );
-        const postData = await postResponse.json();
+        stage = 'detail';
+        const postData = await requestJson(`/newtv/post.php?id=${encodeURIComponent(first.id)}`, { Lastep: '', Usertoken: '' });
 
         let targetId = first.id;
         if (type === 'series') {
@@ -276,11 +303,9 @@ async function fetchPlatform(platform, title, type, season, episode) {
             targetId = postData.main_id || first.id;
         }
 
-        const playerResponse = await fetch(
-            `${api}/newtv/player.php?id=${encodeURIComponent(targetId)}`,
-            { headers: newTvHeaders(config.ott, { Usertoken: '' }), signal: AbortSignal.timeout(15000) }
-        );
-        const player = await playerResponse.json();
+        stage = 'player';
+        const player = await requestJson(`/newtv/player.php?id=${encodeURIComponent(targetId)}`, { Usertoken: '' });
+        diagnostics.push({ platform, stage, status: player.status, hasLink: Boolean(player.video_link) });
         if (player.status && player.status !== 'ok') {
             console.log(`[NetMirror] ${platform} player status: ${player.status} — accepting if link present`);
         }
@@ -297,6 +322,8 @@ async function fetchPlatform(platform, title, type, season, episode) {
             }
         }];
     } catch (error) {
+        diagnostics.push({ platform, stage, host: api ? new URL(api).host : undefined,
+            error: error.code || error.cause?.code || error.name, http: error.response?.status });
         console.log(`[NetMirror] ${platform} failed: ${error.message}`);
         return [];
     }
@@ -317,10 +344,12 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
     const type = mediaType === 'tv' ? 'series' : 'movie';
     const season = mediaType === 'tv' ? (seasonNum || null) : null;
     const episode = mediaType === 'tv' ? (episodeNum || null) : null;
+    const diagnostics = options.diagnostics || [];
 
     try {
         const details = await getDetails(mediaType === 'tv' ? 'tv' : 'movie', tmdbId);
         const title = (details && (details.title || details.name)) || '';
+        diagnostics.push({ stage: 'metadata', hasTitle: Boolean(title) });
         if (!title) {
             console.log(`[NetMirror] No TMDB title resolved for ${tmdbId}`);
             return [];
@@ -339,7 +368,7 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
             const fallback = direct.length ? [] : await Promise.all(
                 PLATFORM_ORDER
                     .filter((platform) => platform !== 'netflix' || direct.length === 0)
-                    .map((platform) => fetchPlatform(platform, title, type, season, episode))
+                    .map((platform) => fetchPlatform(platform, title, type, season, episode, diagnostics))
             );
             const streams = hdOnly([...direct, ...fallback.flat()], true);
             if (streams.length) streamCache.set(key, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL });
@@ -350,6 +379,7 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
         inflight.set(key, request);
         return request;
     } catch (err) {
+        diagnostics.push({ stage: 'metadata', error: err.code || err.cause?.code || err.name });
         console.error(`[NetMirror] Error: ${err.message}`);
         return [];
     }

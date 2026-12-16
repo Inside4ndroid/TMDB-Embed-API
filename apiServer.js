@@ -378,8 +378,9 @@ app.get('/api/streams/:provider/:type/:tmdbId', async (req,res) => {
     const tmdbType = type === 'movie' ? 'movie' : 'tv';
     const imdbId = await resolveImdbId(tmdbType, tmdbId); if (imdbId) metrics.tmdbToImdbLookups++;
     const t0 = Date.now();
+    const diagnostics = prov.name === 'netmirror' && req.query.diagnostics === '1' ? [] : undefined;
     let streams = await prov.fetch({ tmdbId, type, season, episode, imdbId,
-      filters: { hlsOnly: prov.name === 'netmirror' && req.query.format === 'hls' } });
+      filters: { hlsOnly: prov.name === 'netmirror' && req.query.format === 'hls', diagnostics } });
     const providerTimings = { [prov.name]: Date.now()-t0 };
     streams = applyFilters(streams, prov.name, config.minQualities, config.excludeCodecs);
     metrics.streamsReturned += streams.length;
@@ -388,7 +389,8 @@ app.get('/api/streams/:provider/:type/:tmdbId', async (req,res) => {
       streams = processStreamsForProxy(streams, serverUrl);
       streams = streams.map(s => { if (s && typeof s === 'object') { const { headers, ...rest } = s; return rest; } return s; });
     }
-    res.json({ success:true, provider: prov.name, tmdbId, imdbId, count: streams.length, providerTimings, streams });
+    res.json({ success:true, provider: prov.name, tmdbId, imdbId, count: streams.length, providerTimings, streams,
+      ...(diagnostics ? { diagnostics } : {}) });
   } catch (e) {
     metrics.lastError = e.message;
     res.status(500).json({ success:false, error:'INTERNAL_ERROR', message:e.message });

@@ -98,7 +98,7 @@ function createFetchFunction(providerInfo) {
         global.currentRequestConfig = previousConfig || {};
       } else if (providerInfo.name === 'netmirror') {
         result = await module[funcName](ctx.tmdbId, mediaType, ctx.season || null, ctx.episode || null,
-          { hlsOnly: ctx.filters?.hlsOnly === true });
+          { hlsOnly: ctx.filters?.hlsOnly === true, diagnostics: ctx.filters?.diagnostics });
       } else {
         // Standard provider call
         result = await module[funcName](ctx.tmdbId, mediaType, ctx.season || null, ctx.episode || null);
