@@ -1,5 +1,22 @@
 const { getDetails } = require('../utils/tmdb');
 const cheerio = require('cheerio');
+const axios = require('axios');
+
+// Use the same HTTP transport as the working providers. Native fetch has
+// different proxy/DNS behavior on the hosting platform and failed discovery.
+async function fetch(url, options = {}) {
+    const response = await axios.request({
+        url: String(url), method: 'GET', headers: options.headers,
+        signal: options.signal, responseType: 'text', timeout: 20000,
+        maxContentLength: 2 * 1024 * 1024, validateStatus: () => true,
+    });
+    return {
+        ok: response.status >= 200 && response.status < 300,
+        status: response.status,
+        text: async () => response.data,
+        json: async () => JSON.parse(response.data),
+    };
+}
 
 const STREAM_CACHE_TTL = 25 * 60 * 1000;
 const PLATFORM_ORDER = ['netflix', 'primevideo', 'hotstar', 'disney'];

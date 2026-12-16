@@ -1,8 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const axios = require('axios');
 
 test('NetMirror current playback flow', async (t) => {
     const fetchOriginal = global.fetch;
+    const requestOriginal = axios.request;
+    axios.request = async options => {
+        const response = await global.fetch(options.url, { headers: options.headers, signal: options.signal });
+        return { status: response.status, data: await response.text() };
+    };
     const tmdbPath = require.resolve('../utils/tmdb');
     const tmdb = require(tmdbPath);
     const baseOriginal = process.env.NETMIRROR_API_BASE;
@@ -14,6 +20,7 @@ test('NetMirror current playback flow', async (t) => {
     };
     t.after(() => {
         global.fetch = fetchOriginal;
+        axios.request = requestOriginal;
         require.cache[tmdbPath].exports = tmdb;
         if (baseOriginal === undefined) delete process.env.NETMIRROR_API_BASE;
         else process.env.NETMIRROR_API_BASE = baseOriginal;
