@@ -27,6 +27,7 @@ function nextLang() { return ACCEPT_LANG_POOL[langIndex++ % ACCEPT_LANG_POOL.len
 const streamCache = new Map();
 const inflight = new Map();
 let resolvedApiUrl = '';
+let discoveryRequest;
 
 const NEW_TV_DOMAINS = [
     'aHR0cHM6Ly9tb2JpbGVkZXRlY3RzLmNvbQ==',
@@ -72,6 +73,13 @@ function newTvHeaders(ott, extra = {}) {
 
 async function resolveNewTvApi() {
     if (resolvedApiUrl) return resolvedApiUrl;
+    if (process.env.NETMIRROR_NEWTV_API_BASE) return process.env.NETMIRROR_NEWTV_API_BASE.replace(/\/$/, '');
+    if (discoveryRequest) return discoveryRequest;
+    discoveryRequest = discoverNewTvApi().finally(() => { discoveryRequest = null; });
+    return discoveryRequest;
+}
+
+async function discoverNewTvApi() {
     const custom = (process.env.NEWTV_DOMAINS || '')
         .split(',')
         .map((value) => value.trim().replace(/\/$/, ''))
@@ -81,17 +89,22 @@ async function resolveNewTvApi() {
         ...NEW_TV_DOMAINS.map((value) => Buffer.from(value, 'base64').toString('utf8'))
     ];
 
-    for (const domain of domains) {
+    // Discovery hosts rotate. Probe a small batch concurrently so one dead
+    // hostname does not stall every provider behind a ten-second timeout.
+    for (let offset = 0; offset < domains.length; offset += 4) {
         try {
-            const response = await fetch(`${domain}/checknewtv.php`, {
-                headers: { ...newTvHeaders('nf') },
-                signal: AbortSignal.timeout(10000)
-            });
-            const data = await response.json();
-            if (data.token_hash) {
-                resolvedApiUrl = Buffer.from(data.token_hash, 'base64').toString('utf8').replace(/\/$/, '');
-                return resolvedApiUrl;
-            }
+            resolvedApiUrl = await Promise.any(domains.slice(offset, offset + 4).map(async domain => {
+                const response = await fetch(`${domain}/checknewtv.php`, {
+                    headers: newTvHeaders('nf'), signal: AbortSignal.timeout(4000)
+                });
+                if (!response.ok) throw new Error(`Discovery HTTP ${response.status}`);
+                const data = await response.json();
+                if (!data.token_hash) throw new Error('Discovery response missing API');
+                const api = new URL(Buffer.from(data.token_hash, 'base64').toString('utf8'));
+                if (api.protocol !== 'https:' || api.username || api.password) throw new Error('Invalid discovery API');
+                return api.href.replace(/\/$/, '');
+            }));
+            return resolvedApiUrl;
         } catch {
             // Try the next rotating discovery domain.
         }
@@ -281,7 +294,7 @@ function hdOnly(streams, forceHd) {
     return hd.length ? hd : streams;
 }
 
-async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = null) {
+async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = null, options = {}) {
     console.log(`[NetMirror] Fetching streams for TMDB ID: ${tmdbId}, Type: ${mediaType}`);
 
     const type = mediaType === 'tv' ? 'series' : 'movie';
@@ -296,7 +309,7 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
             return [];
         }
 
-        const key = `${tmdbId}:${type}:${season || 0}:${episode || 0}`;
+        const key = `${tmdbId}:${type}:${season || 0}:${episode || 0}:${options.hlsOnly ? 'hls' : 'all'}`;
         const cached = streamCache.get(key);
         if (cached && cached.expiresAt > Date.now()) {
             return hdOnly(cached.streams, true);
@@ -305,7 +318,7 @@ async function getNetmirrorStreams(tmdbId, mediaType = 'movie', seasonNum = null
         if (running) return running;
 
         const request = (async () => {
-            const direct = await fetchNetflix(tmdbId, type, title, season, episode);
+            const direct = options.hlsOnly ? [] : await fetchNetflix(tmdbId, type, title, season, episode);
             const fallback = direct.length ? [] : await Promise.all(
                 PLATFORM_ORDER
                     .filter((platform) => platform !== 'netflix' || direct.length === 0)

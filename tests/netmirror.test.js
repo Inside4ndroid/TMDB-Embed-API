@@ -61,4 +61,23 @@ test('NetMirror current playback flow', async (t) => {
         assert.deepEqual(await get('1562642'), []);
         assert.equal(directCalls, 2);
     });
+
+    await t.test('HLS mode skips MP4 lookup and shares discovery across platforms', async () => {
+        let discoveryCalls = 0;
+        global.fetch = async (input, options) => {
+            const url = new URL(input);
+            assert.notEqual(url.hostname, 'net78.cc', 'HLS audio must not call the MP4-only path');
+            if (url.pathname === '/checknewtv.php') {
+                discoveryCalls++;
+                return Response.json({ token_hash: Buffer.from('https://api.example').toString('base64') });
+            }
+            if (url.pathname.endsWith('search.php')) return Response.json({ searchResult: [{ id: 'movie-id', t: 'Test title' }] });
+            if (url.pathname.endsWith('post.php')) return Response.json({ main_id: 'movie-id', type: 'm' });
+            return Response.json({ status: 'ok', video_link: `https://cdn.example/${options.headers.Ott}/master.m3u8`, referer: 'https://net89.cc' });
+        };
+        const result = await load()('969681', 'movie', null, null, { hlsOnly: true });
+        assert.ok(result.length > 0);
+        assert.ok(result.every(source => source.url.endsWith('.m3u8')));
+        assert.ok(discoveryCalls <= 4, 'platforms must share a single discovery batch');
+    });
 });
