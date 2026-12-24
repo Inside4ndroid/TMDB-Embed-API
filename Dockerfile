@@ -1,5 +1,5 @@
 # ---------- Build Stage ----------
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 ARG VERSION=dev
 WORKDIR /app
 
@@ -18,7 +18,7 @@ COPY utils ./utils
 COPY README.md ./
 
 # ---------- Runtime Stage ----------
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 ARG VERSION=dev
 WORKDIR /app
 ENV NODE_ENV=production \
@@ -56,4 +56,5 @@ LABEL org.opencontainers.image.title="TMDB Embed API" \
 # Healthcheck (simple)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD wget -qO- http://localhost:${API_PORT:-8787}/api/health || exit 1
 
-CMD ["node","apiServer.js"]
+# --max-old-space-size keeps V8 below the container limit so an oversized heap is a GC’d error, not an OOM kill.
+CMD ["node","--max-old-space-size=768","apiServer.js"]

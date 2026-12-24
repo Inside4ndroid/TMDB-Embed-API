@@ -9,13 +9,20 @@ const VIXSRC_HEADERS = {
     'Origin': BASE_URL
 };
 
+function logRequestFailure(stage, error) {
+    const status = error.response?.status;
+    const reason = status ? `HTTP ${status}` : (error.code || 'request failed');
+    console.warn(`[Vixsrc] ${stage}: ${reason}`);
+}
+
 // Step 1: GET /api/movie/{id} or /api/tv/{id}/{s}/{e} → { src: "/embed/..." }
 async function fetchApi(url) {
     try {
         const response = await axios.get(url, { headers: VIXSRC_HEADERS, timeout: 10000 });
         if (response.status !== 200 || !response.data) return null;
         return response.data;
-    } catch {
+    } catch (error) {
+        logRequestFailure('Metadata request', error);
         return null;
     }
 }
@@ -30,7 +37,8 @@ async function fetchEmbedPage(suburl) {
         });
         if (response.status !== 200) return null;
         return response.data;
-    } catch {
+    } catch (error) {
+        logRequestFailure('Embed page request', error);
         return null;
     }
 }
@@ -39,7 +47,17 @@ async function fetchEmbedPage(suburl) {
 function extractTokenData(html) {
     const token = html.match(/token["']\s*:\s*["']([^"']+)/)?.[1];
     const expires = html.match(/expires["']\s*:\s*["']([^"']+)/)?.[1];
-    const playlist = html.match(/url\s*:\s*["']([^"']+)/)?.[1];
+    let playlist = html.match(/url\s*:\s*["']([^"']+)/)?.[1];
+    // Preserve the active server's advertised query (for example cf=1).
+    // The embed's masterPlaylist URL alone omits this server selection.
+    const advertised = html.match(/window\.streams\s*=\s*(\[[^\n]+?\]);/)?.[1];
+    if (advertised) {
+        try {
+            const servers = JSON.parse(advertised);
+            playlist = (servers.find(server => server.active) || servers[0])?.url || playlist;
+        } catch { /* Older embeds only expose masterPlaylist.url. */ }
+    }
+    const asn = html.match(/["']asn["']\s*:\s*["']([^"']*)/)?.[1];
 
     if (!token || !expires || !playlist) return null;
 
@@ -49,14 +67,19 @@ function extractTokenData(html) {
         return null;
     }
 
-    return { token, expires, playlist };
+    return { token, expires, playlist, asn };
 }
 
 // Step 4: Append token params to master URL
 function buildMasterUrl(tokenData) {
-    const { token, expires, playlist } = tokenData;
-    const sep = playlist.includes('?') ? '&' : '?';
-    return `${playlist}${sep}token=${token}&expires=${expires}&h=1`;
+    const { token, expires, playlist, asn } = tokenData;
+    const url = new URL(playlist);
+    url.searchParams.set('token', token);
+    url.searchParams.set('expires', expires);
+    if (asn) url.searchParams.set('asn', asn);
+    // h=1 requests a capability the embed may not grant. The normal player
+    // omits it unless enabled; forcing it causes a 403 even for valid tokens.
+    return url.href;
 }
 
 // Step 5: Fetch the master HLS playlist
@@ -69,7 +92,8 @@ async function fetchPlaylist(masterUrl, pageApiUrl) {
         });
         if (response.status !== 200) return null;
         return response.data;
-    } catch {
+    } catch (error) {
+        logRequestFailure('HLS playlist request', error);
         return null;
     }
 }
@@ -142,7 +166,7 @@ async function getVixsrcStreams(tmdbId, mediaType = 'movie', seasonNum = null, e
         console.log('[Vixsrc] No src returned from API');
         return [];
     }
-    console.log(`[Vixsrc] Step 2 - Fetching embed page: ${BASE_URL}${apiData.src}`);
+    console.log('[Vixsrc] Step 2 - Fetching embed page');
 
     const html = await fetchEmbedPage(apiData.src);
     if (!html) {
@@ -158,15 +182,16 @@ async function getVixsrcStreams(tmdbId, mediaType = 'movie', seasonNum = null, e
     }
 
     const masterUrl = buildMasterUrl(tokenData);
-    console.log(`[Vixsrc] Step 3 - Master URL: ${masterUrl}`);
+    console.log('[Vixsrc] Step 3 - Fetching HLS master playlist');
 
-    const playlistContent = await fetchPlaylist(masterUrl, apiUrl);
+    const embedUrl = new URL(apiData.src, BASE_URL).href;
+    const playlistContent = await fetchPlaylist(masterUrl, embedUrl);
     if (!playlistContent) {
         console.log('[Vixsrc] Failed to fetch HLS playlist');
         return [];
     }
 
-    const { sources, subtitles } = parsePlaylist(playlistContent, masterUrl, apiUrl);
+    const { sources, subtitles } = parsePlaylist(playlistContent, masterUrl, embedUrl);
 
     if (sources.length === 0) {
         console.log('[Vixsrc] No streams found in HLS playlist');

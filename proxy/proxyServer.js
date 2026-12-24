@@ -5,9 +5,56 @@
 const cors = require('cors');
 const fetch = require('node-fetch');
 
+// Byte-bounded: the old 2000-entry count cap allowed ~10 GB of segment data to stay resident.
 const CACHE_MAX_SIZE = 2000;
+const SEGMENT_CACHE_MAX_BYTES = Math.max(0, parseInt(process.env.SEGMENT_CACHE_MAX_MB || '96', 10)) * 1024 * 1024;
 const CACHE_EXPIRY_MS = 2 * 60 * 60 * 1000; // 2 hours
+// key(url, range) -> { data, headers, timestamp, size }
 const segmentCache = new Map();
+let segmentCacheBytes = 0;
+let segmentCacheKey = (url, range) => `${url}|${range || ''}`;
+
+function cacheDelete(key) {
+ const e = segmentCache.get(key);
+ if (!e) return;
+ segmentCacheBytes -= e.size || 0;
+ segmentCache.delete(key);
+}
+
+function trimCache() {
+ if (segmentCacheBytes <= SEGMENT_CACHE_MAX_BYTES) return;
+ const entries = Array.from(segmentCache.entries()).sort((a, b) => a[1].timestamp - b[1].timestamp);
+ for (const [k] of entries) {
+  if (segmentCacheBytes <= SEGMENT_CACHE_MAX_BYTES) break;
+  cacheDelete(k);
+ }
+}
+
+function cacheGet(url, range) {
+ if (isCacheDisabled()) return null;
+ const key = segmentCacheKey(url, range);
+ const e = segmentCache.get(key);
+ if (!e) return null;
+ if (Date.now() - e.timestamp > CACHE_EXPIRY_MS) { cacheDelete(key); return null; }
+ return e;
+}
+
+function cachePut(url, range, data, headers) {
+ if (isCacheDisabled()) return;
+ const size = data.byteLength || data.length || 0;
+ if (size > SEGMENT_CACHE_MAX_BYTES) return; // never let one object eat the budget
+ const key = segmentCacheKey(url, range);
+ if (segmentCache.has(key)) cacheDelete(key);
+ while ((segmentCache.size >= CACHE_MAX_SIZE || segmentCacheBytes + size > SEGMENT_CACHE_MAX_BYTES) && segmentCache.size) {
+  // evict oldest by timestamp
+  let oldestKey = null, oldestTs = Infinity;
+  for (const [k, v] of segmentCache.entries()) if (v.timestamp < oldestTs) { oldestTs = v.timestamp; oldestKey = k; }
+  if (!oldestKey) break;
+  cacheDelete(oldestKey);
+ }
+ segmentCache.set(key, { data, headers, timestamp: Date.now(), size });
+ segmentCacheBytes += size;
+}
 // Track first open-ended (bytes=0-) range per target to clamp only once per TTL window
 const openRangeClampMap = new Map();
 const OPEN_RANGE_CLAMP_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -23,14 +70,10 @@ function isCacheDisabled() {
 
 function cleanupCache() {
     const now = Date.now();
-    for (const [url, entry] of segmentCache.entries()) {
-        if (now - entry.timestamp > CACHE_EXPIRY_MS) segmentCache.delete(url);
+    for (const [key, entry] of segmentCache.entries()) {
+        if (now - entry.timestamp > CACHE_EXPIRY_MS) cacheDelete(key);
     }
-    if (segmentCache.size > CACHE_MAX_SIZE) {
-        const entries = Array.from(segmentCache.entries()).sort((a, b) => a[1].timestamp - b[1].timestamp);
-        const toRemove = entries.slice(0, segmentCache.size - CACHE_MAX_SIZE);
-        toRemove.forEach(([u]) => segmentCache.delete(u));
-    }
+    trimCache();
     return segmentCache.size;
 }
 setInterval(cleanupCache, 30 * 60 * 1000).unref();
@@ -51,26 +94,55 @@ function cleanupTailPrefetch() {
 }
 setInterval(cleanupTailPrefetch, 15 * 60 * 1000).unref();
 
-function getCachedSegment(url) {
-    if (isCacheDisabled()) return null;
-    const e = segmentCache.get(url);
-    if (!e) return null;
-    if (Date.now() - e.timestamp > CACHE_EXPIRY_MS) { segmentCache.delete(url); return null; }
-    return e;
+function getCachedSegment(url, range) {
+    return cacheGet(url, range);
 }
 
-async function prefetchSegment(url, headers) {
-    if (isCacheDisabled() || segmentCache.size >= CACHE_MAX_SIZE) return;
-    const existing = segmentCache.get(url);
-    if (existing && Date.now() - existing.timestamp <= CACHE_EXPIRY_MS) return;
+// Cap simultaneous prefetch downloads; rewriting a playlist used to fire one fetch per segment at once.
+const PREFETCH_CONCURRENCY = 2;
+let prefetchActive = 0;
+const prefetchQueue = [];
+function pumpPrefetch() {
+    while (prefetchActive < PREFETCH_CONCURRENCY && prefetchQueue.length) {
+        const job = prefetchQueue.shift();
+        prefetchActive++;
+        job().catch(() => undefined).finally(() => { prefetchActive--; pumpPrefetch(); });
+    }
+}
+
+// Fetch with a byte cap; aborts and returns null if the body exceeds the cap.
+async function fetchLimited(url, headers, capBytes) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
-        const resp = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers } });
-        if (!resp.ok) return;
-        const data = new Uint8Array(await resp.arrayBuffer());
+        const resp = await fetch(url, { headers: { "User-Agent": DEFAULT_UA, ...headers }, signal: controller.signal });
+        if (!resp.ok) return null;
+        const chunks = []; let total = 0;
+        for await (const chunk of resp.body) {
+            total += chunk.length;
+            if (total > capBytes) { controller.abort(); return null; }
+            chunks.push(chunk);
+        }
+        return { data: new Uint8Array(Buffer.concat(chunks, total)), resp };
+    } catch (_e) { return null; }
+    finally { clearTimeout(timer); }
+}
+
+function prefetchSegment(url, headers, range) {
+    if (isCacheDisabled() || SEGMENT_CACHE_MAX_BYTES === 0) return;
+    if (prefetchQueue.length >= 64) return; // bound the queue; player requests are served on demand anyway
+    if (cacheGet(url, range)) return;
+    prefetchQueue.push(async () => {
+        if (cacheGet(url, range)) return;
+        const cap = Math.min(SEGMENT_CACHE_MAX_BYTES, 16 * 1024 * 1024);
+        const h = range ? { ...headers, Range: range } : headers;
+        const r = await fetchLimited(url, h, cap);
+        if (!r) return;
         const responseHeaders = {};
-        resp.headers.forEach((v, k) => responseHeaders[k] = v);
-        segmentCache.set(url, { data, headers: responseHeaders, timestamp: Date.now() });
-    } catch (_e) { /* ignore */ }
+        r.resp.headers.forEach((v, k) => responseHeaders[k] = v);
+        cachePut(url, range, r.data, responseHeaders);
+    });
+    pumpPrefetch();
 }
 
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -187,7 +259,7 @@ function createProxyRoutes(app) {
         const tailPrefetchEnabled = req.query.tailPrefetch !== '0';
         let tailPrefetchKB = parseInt(req.query.tailPrefetchKB || '256', 10);
         if (isNaN(tailPrefetchKB) || tailPrefetchKB < 64) tailPrefetchKB = 256;
-        if (tailPrefetchKB > 2048) tailPrefetchKB = 2048; // max 2MB tail window
+        if (tailPrefetchKB > 1024) tailPrefetchKB = 1024; // max 1MB: tailPrefetchMap is unbounded per URL
         let openChunkKB = parseInt(req.query.openChunkKB || '4096', 10);
         if (isNaN(openChunkKB) || openChunkKB < 64) openChunkKB = 4096;
         if (openChunkKB > 16384) openChunkKB = 16384; // cap at 16MB
@@ -239,14 +311,21 @@ function createProxyRoutes(app) {
         }
         if (debug) console.log('[ts-proxy] incoming', { url: targetUrl, range, effectiveRange, appliedClamp, clampOpen, progressiveOpen, openChunkKB, noSynth, initChunkKB, force200, tailPrefetchEnabled, tailPrefetchKB });
         if (!isCacheDisabled()) {
-            const cached = getCachedSegment(targetUrl);
+            const cached = getCachedSegment(targetUrl, effectiveRange);
             if (cached) {
                 const ct = inferContentType(cached.headers['content-type'], targetUrl);
                 res.setHeader('Content-Type', ct);
                 res.setHeader('Cache-Control', 'public, max-age=3600');
                 res.setHeader('Access-Control-Allow-Origin', '*');
                 res.setHeader('Accept-Ranges', 'bytes');
-                if (debug) console.log('[ts-proxy] cache hit');
+                // Only serve a range-cache hit as 206 when the stored body really is that range
+                const storedCR = cached.headers['content-range'];
+                if (effectiveRange && storedCR) {
+                    res.status(206);
+                    res.setHeader('Content-Range', storedCR);
+                    res.setHeader('Content-Length', cached.size.toString());
+                }
+                if (debug) console.log('[ts-proxy] cache hit', { range: effectiveRange || null });
                 return res.send(Buffer.from(cached.data));
             }
         }
@@ -325,9 +404,10 @@ function createProxyRoutes(app) {
                     (async () => {
                         try {
                             if (debug) console.log('[ts-proxy] tail prefetch start', { tailRange });
-                            const tr = await fetch(targetUrl, { headers: { 'User-Agent': DEFAULT_UA, ...headers, Range: tailRange } });
+                            const tr = await fetch(targetUrl, { headers: { 'User-Agent': DEFAULT_UA, ...headers, Range: tailRange }, signal: AbortSignal.timeout(15000) });
                             if (tr.status === 206) {
                                 const buf = Buffer.from(await tr.arrayBuffer());
+                        if (buf.length > Math.max(tailBytes * 2, 4 * 1024 * 1024)) { if (debug) console.log('[ts-proxy] tail prefetch oversize, discarded', buf.length); return; }
                                 const cr = tr.headers.get('content-range');
                                 if (cr) {
                                     const mm = cr.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
@@ -405,7 +485,20 @@ function createProxyRoutes(app) {
             res.setHeader('Cache-Control', 'public, max-age=3600');
             res.setHeader('Access-Control-Allow-Origin', '*');
             if (debug) console.log('[ts-proxy] streaming body', { status: resp.status, ct: upstreamCT, cl, contentRange: force200 ? undefined : contentRange });
-            resp.body.pipe(res);
+            // Tee complete, small segments into the byte-bounded cache (no Range only).
+            const canCache = !isCacheDisabled() && SEGMENT_CACHE_MAX_BYTES > 0 && resp.status === 200 && !effectiveRange && resp.body;
+            const cacheCap = Math.min(SEGMENT_CACHE_MAX_BYTES, 8 * 1024 * 1024);
+            if (canCache && Number(cl) > cacheCap) { resp.body.pipe(res); return; }
+            if (canCache) {
+                const chunks = []; let total = 0, tooBig = false;
+                const hdrs = {}; resp.headers.forEach((v, k) => hdrs[k] = v);
+                resp.body.on('data', (chunk) => { if (tooBig) return; total += chunk.length; if (total > cacheCap) { tooBig = true; chunks.length = 0; return; } chunks.push(chunk); });
+                resp.body.once('end', () => { if (!tooBig) cachePut(targetUrl, null, new Uint8Array(Buffer.concat(chunks, total)), hdrs); });
+                resp.body.once('error', () => { tooBig = true; chunks.length = 0; });
+                resp.body.pipe(res);
+            } else {
+                resp.body.pipe(res);
+            }
         } catch (e) { if (debug) console.log('[ts-proxy] exception', e.message); res.status(500).json({ error: e.message }); }
     });
 

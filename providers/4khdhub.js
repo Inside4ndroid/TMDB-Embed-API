@@ -123,12 +123,23 @@ function validateUrl(url) {
 }
 
 function makeRequest(url, options = {}) {
+    // Hard caps: the old version accumulated the whole body into a string with no size limit
+    // and a timeout that rejected without destroying the socket, so it kept buffering into a dead promise.
+    const MAX_BODY_BYTES = options.maxBytes || 15 * 1024 * 1024; // HTML pages are small; never a video
+    const MAX_TOTAL_MS = options.timeout || 45000;
     return new Promise((resolve, reject) => {
         const maxRedirects = options.maxRedirects || 10;
         let redirectCount = 0;
+        let settled = false;
+        const startedAt = Date.now();
+        const finish = (fn, val) => { if (settled) return; settled = true; fn(val); };
 
         const doRequest = (currentUrl) => {
-            const urlObj = new URL(currentUrl);
+            if (settled) return;
+            const remaining = MAX_TOTAL_MS - (Date.now() - startedAt);
+            if (remaining <= 0) return finish(reject, new Error('Request timeout'));
+            let urlObj;
+            try { urlObj = new URL(currentUrl); } catch (e) { return finish(reject, e); }
             const isHttps = urlObj.protocol === 'https:';
             const httpModule = isHttps ? https : http;
 
@@ -141,7 +152,7 @@ function makeRequest(url, options = {}) {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
                     ...options.headers
                 },
-                timeout: 30000
+                timeout: remaining
             };
 
             const req = httpModule.request(requestOptions, (res) => {
@@ -150,8 +161,8 @@ function makeRequest(url, options = {}) {
                 const location = res.headers['location'];
 
                 if (options.allowRedirects === false && isRedirect) {
-                    resolve({ statusCode: res.statusCode, headers: res.headers, url: currentUrl });
-                    return;
+                    res.destroy();
+                    return finish(resolve, { statusCode: res.statusCode, headers: res.headers, url: currentUrl });
                 }
 
                 if (isRedirect && location && redirectCount < maxRedirects) {
@@ -161,28 +172,59 @@ function makeRequest(url, options = {}) {
                     try {
                         nextUrl = new URL(location, currentUrl).toString();
                     } catch (error) {
-                        resolve({ statusCode: res.statusCode, headers: res.headers, body: '', url: currentUrl });
-                        return;
+                        res.destroy();
+                        return finish(resolve, { statusCode: res.statusCode, headers: res.headers, body: '', url: currentUrl });
                     }
                     console.log(`[4KHDHub] Following redirect (${redirectCount}/${maxRedirects}): ${currentUrl} -> ${nextUrl}`);
                     doRequest(nextUrl);
                     return;
                 }
 
-                let data = '';
-                res.on('data', chunk => data += chunk);
+                // Reject non-HTML/binary bodies before reading them (a mis-pointed redirect can land on the video file itself)
+                const ct = String(res.headers['content-type'] || '').toLowerCase();
+                // Only guard HTML reads; JSON/octet-stream endpoints (domains list, some download pages) are normal
+                if (options.expectHtml && ct && !/text\/|json|xml|html|javascript/.test(ct)) {
+                    res.destroy();
+                    return finish(reject, new Error(`Unexpected content-type: ${ct}`));
+                }
+                const declared = parseInt(res.headers['content-length'] || '0', 10);
+                if (declared > MAX_BODY_BYTES) {
+                    res.destroy();
+                    return finish(reject, new Error(`Response too large: ${declared} bytes`));
+                }
+
+                const chunks = [];
+                let total = 0;
+                res.on('data', (chunk) => {
+                    total += chunk.length;
+                    if (total > MAX_BODY_BYTES) {
+                        res.destroy();
+                        req.destroy();
+                        return finish(reject, new Error(`Response too large (> ${MAX_BODY_BYTES} bytes)`));
+                    }
+                    chunks.push(chunk);
+                });
+                res.on('error', (err) => finish(reject, err));
+                res.on('aborted', () => finish(reject, new Error('Response aborted')));
                 res.on('end', () => {
+                    if (!res.complete) return finish(reject, new Error('Response incomplete'));
+                    const data = Buffer.concat(chunks, total).toString('utf8');
+                    chunks.length = 0;
                     if (options.parseHTML && data) {
                         const $ = cheerio.load(data);
-                        resolve({ $: $, body: data, statusCode: res.statusCode, headers: res.headers, url: currentUrl });
+                        finish(resolve, { $: $, body: data, statusCode: res.statusCode, headers: res.headers, url: currentUrl });
                     } else {
-                        resolve({ body: data, statusCode: res.statusCode, headers: res.headers, url: currentUrl });
+                        finish(resolve, { body: data, statusCode: res.statusCode, headers: res.headers, url: currentUrl });
                     }
                 });
             });
 
-            req.on('error', reject);
-            req.on('timeout', () => reject(new Error('Request timeout')));
+            req.on('error', (err) => finish(reject, err));
+            req.on('timeout', () => {
+                // destroy the socket so the stream stops buffering into an abandoned request
+                req.destroy(new Error('Request timeout'));
+                finish(reject, new Error('Request timeout'));
+            });
             req.end();
         };
 
@@ -270,7 +312,7 @@ function getDomains() {
         return Promise.resolve(cachedDomains);
     }
 
-    return makeRequest(DOMAINS_URL)
+    return makeRequest(DOMAINS_URL, { expectHtml: true })
         .then(response => {
             cachedDomains = JSON.parse(response.body);
             return cachedDomains;
@@ -308,7 +350,7 @@ function getRedirectLinks(url) {
                 }
 
                 if (wphttp1 && data) {
-                    return makeRequest(`${wphttp1}?re=${data}`, { parseHTML: true })
+                    return makeRequest(`${wphttp1}?re=${data}`, { parseHTML: true, expectHtml: true })
                         .then(resp => resp.document.body.textContent.trim())
                         .catch(() => '');
                 }
@@ -675,7 +717,7 @@ function extractHubCloudLinks(url, referer) {
     console.log(`[4KHDHub] Starting HubCloud extraction for: ${url}`);
     const baseUrl = getBaseUrl(url);
 
-    return makeRequest(url, { parseHTML: true })
+    return makeRequest(url, { parseHTML: true, expectHtml: true })
         .then(response => {
             const $ = response.$;
             console.log(`[4KHDHub] Got HubCloud page, looking for download element...`);
@@ -721,7 +763,7 @@ function extractHubCloudLinks(url, referer) {
             }
 
             console.log(`[4KHDHub] Making request to HubCloud download page: ${href}`);
-            return makeRequest(href, { parseHTML: true });
+            return makeRequest(href, { parseHTML: true, expectHtml: true });
         })
         .then(response => {
             const $ = response.$;
@@ -1165,7 +1207,7 @@ function searchContent(query) {
 
             const baseUrl = domains['4khdhub'];
             const searchUrl = `${baseUrl}/?s=${encodeURIComponent(query)}`;
-            return makeRequest(searchUrl, { parseHTML: true })
+            return makeRequest(searchUrl, { parseHTML: true, expectHtml: true })
                 .then(response => ({ response, baseUrl }));
         })
         .then(({ response, baseUrl }) => {
@@ -1206,7 +1248,7 @@ function searchContent(query) {
 }
 
 function loadContent(url) {
-    return makeRequest(url, { parseHTML: true })
+    return makeRequest(url, { parseHTML: true, expectHtml: true })
         .then(response => {
             const $ = response.$;
             const title = $('h1.page-title').text().split('(')[0].trim() || '';
@@ -1398,7 +1440,7 @@ function extractStreamingLinks(downloadLinks) {
 function extractHubDriveLinks(url, referer) {
     console.log(`[4KHDHub] Starting HubDrive extraction for: ${url}`);
 
-    return makeRequest(url, { parseHTML: true })
+    return makeRequest(url, { parseHTML: true, expectHtml: true })
         .then(response => {
             const $ = response.$;
 
